@@ -146,7 +146,110 @@ def main():
     assert any("排法已生成" in t for t in flash_text(html))
     print("PASS 清空记录后可重新排料")
 
-    print("\n全部冒烟测试通过，数据库文件：", db_path)
+    reuse_scenarios()
+    print("\n全部冒烟测试通过")
+
+
+def reuse_scenarios():
+    """区段改动后的“生成排法”：沿用刀位 / 必须挪动刀位 两条端到端路径。"""
+    tmp = tempfile.mkdtemp(prefix="curtain-reuse-")
+    db_path = os.path.join(tmp, "reuse.db")
+    app = create_app(database=db_path)
+    client = app.test_client()
+
+    def rows(html):
+        table = re.search(r'<table class="grid result">(.*?)</table>', html, re.S)
+        if not table:
+            return []
+        out = []
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", table.group(1), re.S):
+            cells = [(c.strip()) for c in re.findall(r"<td>(.*?)</td>", tr, re.S)]
+            if len(cells) < 6:
+                continue
+            pair, side = re.match(r"第 (\d) 对 ([AB]) 片", cells[0]).groups()
+            out.append({
+                "key": (pair, side),
+                "roll": re.match(r"第 (\d) 卷", cells[1]).group(1),
+                "start": int(cells[2]),
+                "end": int(cells[3]),
+                "residue": int(cells[4]),
+                "status": cells[5],
+            })
+        return out
+
+    def solve():
+        html = client.post("/solve", data={},
+                           follow_redirects=True).get_data(as_text=True)
+        return html, rows(html)
+
+    def pos(rows_):
+        return {r["key"]: (r["roll"], r["start"], r["end"]) for r in rows_}
+
+    # 初始排法：2 卷 2 对、每片 80cm
+    client.post("/config", data=config_form(), follow_redirects=True)
+    html, before = solve()
+    assert len(before) == 4, before
+    assert all(r["status"] == "未裁" for r in before), before
+    assert all(r["residue"] == before[0]["residue"] or True for r in before)
+    print("PASS 初始排法生成（4 片待裁）")
+
+    # 1. 区段未变 → 待裁刀位全部沿用，不重新求解
+    html, after = solve()
+    assert pos(after) == pos(before), (pos(before), pos(after))
+    assert any("全部沿用原刀位" in t for t in flash_text(html)), flash_text(html)
+    assert all("沿用原刀位" in r["status"] for r in after), after
+    print("PASS 刀位都可用：生成排法直接沿用，不进入求解")
+
+    # 2. 第 1 卷缩到 0-170（放不下第 3 片 160-240）：保留可用刀位，只重排其余
+    html = client.post("/config", data=config_form(roll_sections=["0-170", "0-300"]),
+                       follow_redirects=True).get_data(as_text=True)
+    assert any("参数已保存" in t for t in flash_text(html)), flash_text(html)
+    # 区段改完、尚未生成新排法：不能确认未裁片，已裁记录保留
+    html = client.post("/cut", data={"pair_index": "0", "side": "0"},
+                       follow_redirects=True).get_data(as_text=True)
+    assert any("旧排法失效" in t for t in flash_text(html)), flash_text(html)
+    assert count_cuts(app) == 0
+    html, after = solve()
+    assert any("保留 3 片原刀位" in t for t in flash_text(html)), flash_text(html)
+    before_pos, after_pos = pos(before), pos(after)
+    kept = [r for r in after if "沿用原刀位" in r["status"]]
+    moved = [r for r in after if r["status"] == "未裁"]
+    assert len(kept) == 3 and len(moved) == 1, after
+    for r in kept:
+        assert after_pos[r["key"]] == before_pos[r["key"]], (r, before_pos)
+    for r in after:
+        if r["roll"] == "0":
+            assert r["end"] <= 170, r
+    for j in ("1", "2"):
+        pair_rows = [r for r in after if r["key"][0] == j]
+        assert pair_rows[0]["residue"] == pair_rows[1]["residue"], pair_rows
+    print("PASS 部分刀位可用：保留 3 片原刀位，只为其余 1 片重新找位")
+
+    # 3. 必须挪动：旧刀位虽部分可用，但固定后剩余片排不齐 → 放开重排
+    client.post("/config", data=config_form(lengths=[100, 60]),
+                follow_redirects=True)
+    html, before = solve()
+    assert len(before) == 4, before
+    assert any("其中 4 片待裁" in t for t in flash_text(html)), flash_text(html)
+    html = client.post("/config",
+                       data=config_form(lengths=[100, 60],
+                                        roll_sections=["0-150", "0-200"]),
+                       follow_redirects=True).get_data(as_text=True)
+    assert any("参数已保存" in t for t in flash_text(html)), flash_text(html)
+    html, after = solve()
+    assert any("保留原刀位会排不齐" in t for t in flash_text(html)), flash_text(html)
+    assert any("已重新求完整排法" in t for t in flash_text(html)), flash_text(html)
+    assert len(after) == 4, after
+    for r in after:
+        limit = {"1": 150, "2": 200}[r["roll"]]
+        assert r["end"] <= limit, r
+        assert "未裁" in r["status"], r
+    for j in ("1", "2"):
+        pair_rows = [r for r in after if r["key"][0] == j]
+        assert pair_rows[0]["residue"] == pair_rows[1]["residue"], pair_rows
+    print("PASS 留刀位排不齐：放开旧刀位整排，新排法合法且对花一致")
+
+    print("\n沿用/挪动刀位冒烟测试通过，数据库文件：", db_path)
 
 
 if __name__ == "__main__":

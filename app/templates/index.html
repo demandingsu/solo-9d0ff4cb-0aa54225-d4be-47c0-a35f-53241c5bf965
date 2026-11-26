@@ -95,7 +95,7 @@
     {% if not layout_items %}
       <p class="hint">尚未生成排法，或上次求解无解。</p>
     {% elif not layout_fresh %}
-      <p class="msg error">参数（含可用区段）已改动，当前排法是旧排法，不能据此确认未裁片，请重新生成。</p>
+      <p class="msg error">参数（含可用区段）已改动，当前排法是旧排法，不能据此确认未裁片，请重新生成。生成时会优先沿用仍可用的原刀位。</p>
     {% else %}
       <p class="msg ok">当前排法与参数一致，可逐片确认已裁。</p>
     {% endif %}
@@ -118,7 +118,7 @@
         <td>{{ it.start_pos }}</td>
         <td>{{ it.end_pos }}</td>
         <td>{{ it.residue }}</td>
-        <td>{% if is_cut %}已裁{% else %}未裁{% endif %}</td>
+        <td>{% if is_cut %}已裁{% elif it.reused and layout_fresh %}未裁（沿用原刀位）{% else %}未裁{% endif %}</td>
         <td>
           {% if is_cut %}
             —

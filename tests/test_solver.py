@@ -283,6 +283,134 @@ def test_deterministic_output():
         assert solver.solve(cfg, [])[1] == first
 
 
+def _layout_map(items):
+    return {
+        (it["pair_index"], it["side"]): (it["roll_index"], it["start"], it["end"])
+        for it in items
+    }
+
+
+def test_preferred_reuse_all_skips_search():
+    # 区段未变：待裁旧刀位全部沿用，不进入求解（mode=reuse_all）
+    cfg = make_cfg()
+    ok, items = solver.solve(cfg, [])
+    assert ok, items
+    preferred = _layout_map(items)  # solve 产出含 "end"
+    report = {}
+    ok, again = solver.solve(cfg, [], preferred=preferred, report=report)
+    assert ok, again
+    assert report["mode"] == "reuse_all", report
+    assert report["reused"] == 4 and report["relocated"] == 0, report
+    assert _layout_map(again) == preferred
+    assert all(it["reused"] for it in again)
+
+
+def test_preferred_partial_keeps_valid_positions():
+    # 第 1 卷缩短到 0-170：超出范围的旧刀位让位，其余原刀位保留
+    cfg = make_cfg()
+    ok, items = solver.solve(cfg, [])
+    assert ok, items
+    preferred = _layout_map(items)
+    changed = make_cfg(
+        rolls=[{"index": 0, "reference": 0, "sections": [[0, 170]]},
+               {"index": 1, "reference": 0, "sections": [[0, 300]]}],
+    )
+    report = {}
+    ok, result = solver.solve(changed, [], preferred=preferred, report=report)
+    assert ok, result
+    assert report["mode"] == "reuse_partial", report
+    kept = {
+        key: pos for key, pos in _layout_map(result).items()
+        if pos == preferred[key]
+    }
+    assert len(kept) == 3, _layout_map(result)
+    assert all(pos in [(0, 0, 80), (0, 80, 160), (1, 0, 80)] for pos in kept.values())
+    for it in result:
+        if it["reused"]:
+            assert it["end"] <= 170 or it["roll_index"] == 1
+    # 剩余片仍满足对花与区段约束
+    a, b = [it for it in result if it["pair_index"] == 1]
+    ra = (a["start"] - changed["rolls"][a["roll_index"]]["reference"]) % 10
+    rb = (b["start"] - changed["rolls"][b["roll_index"]]["reference"]) % 10
+    assert_equal(ra, rb, "重排片对花余数")
+
+
+def test_preferred_moved_when_pins_block_full_layout():
+    # 旧刀位只留下两处可用，但固定它们后剩余片排不齐：必须放开重排
+    cfg = make_cfg(
+        rolls=[{"index": 0, "reference": 0, "sections": [[0, 300]]},
+               {"index": 1, "reference": 0, "sections": [[0, 300]]}],
+        pairs=[{"index": 0, "length": 100}, {"index": 1, "length": 60}],
+    )
+    old = make_cfg(
+        rolls=[{"index": 0, "reference": 0, "sections": [[0, 300]]},
+               {"index": 1, "reference": 0, "sections": [[0, 300]]}],
+        pairs=[{"index": 0, "length": 100}, {"index": 1, "length": 60}],
+    )
+    ok, items = solver.solve(old, [])
+    assert ok, items
+    preferred = _layout_map(items)
+    changed = make_cfg(
+        rolls=[{"index": 0, "reference": 0, "sections": [[0, 150]]},
+               {"index": 1, "reference": 0, "sections": [[0, 200]]}],
+        pairs=[{"index": 0, "length": 100}, {"index": 1, "length": 60}],
+    )
+    report = {}
+    ok, result = solver.solve(changed, [], preferred=preferred, report=report)
+    assert ok, result
+    assert report["mode"] == "moved", report
+    # 放开的排法仍合法：落在新区段内，同对对花一致
+    for it in result:
+        assert any(a <= it["start"] and it["end"] <= b
+                   for a, b in changed["rolls"][it["roll_index"]]["sections"]), it
+    a, b = [it for it in result if it["pair_index"] == 0]
+    assert_equal(a["residue"], b["residue"], "第1对花位余数")
+
+
+def test_cut_record_wins_over_preferred_position():
+    # 已裁片位置只认已裁记录，即使旧排法里该片在别处
+    cfg = make_cfg()
+    cuts = [{
+        "pair_index": 0, "side": 0, "roll_index": 0,
+        "start_pos": 0, "end_pos": 80, "reference": 0, "length": 80,
+    }]
+    preferred = {
+        (0, 0): {"roll_index": 0, "start": 160, "end": 240},  # 旧排法的其他位置
+        (0, 1): {"roll_index": 0, "start": 80, "end": 160},
+        (1, 0): {"roll_index": 1, "start": 0, "end": 80},
+        (1, 1): {"roll_index": 1, "start": 80, "end": 160},
+    }
+    report = {}
+    ok, items = solver.solve(cfg, cuts, preferred=preferred, report=report)
+    assert ok, items
+    cut_item = next(it for it in items if (it["pair_index"], it["side"]) == (0, 0))
+    assert cut_item["cut"] is True
+    assert (cut_item["roll_index"], cut_item["start"], cut_item["end"]) == (0, 0, 80)
+    assert cut_item["reused"] is False
+    b_item = next(it for it in items if (it["pair_index"], it["side"]) == (0, 1))
+    assert (b_item["roll_index"], b_item["start"]) == (0, 80)
+    assert b_item["reused"] is True
+    assert report["reused"] == 3 and report["relocated"] == 0, report
+
+
+def test_preferred_ignores_stale_or_invalid_hints():
+    # 长度变了/不在新区段内的旧刀位不算可用，直接完整求解
+    cfg = make_cfg(pairs=[{"index": 0, "length": 70}, {"index": 1, "length": 80}])
+    preferred = {
+        (0, 0): {"roll_index": 0, "start": 0, "end": 80},     # 长度不符
+        (0, 1): {"roll_index": 0, "start": 80, "end": 160},
+        (1, 0): {"roll_index": 0, "start": 0, "end": 80},     # 与 0A 重叠且长度不符
+    }
+    report = {}
+    ok, items = solver.solve(cfg, [], preferred=preferred, report=report)
+    assert ok, items
+    # 只有 (0,1) 的旧刀位长度/区段仍有效，其余线索被忽略
+    assert report["hint_count"] == 1 and report["reused"] == 1, report
+    assert report["mode"] == "reuse_partial", report
+    for it in items:
+        assert_equal(it["end"] - it["start"], cfg["pairs"][it["pair_index"]]["length"], "裁长")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

@@ -5,6 +5,12 @@
 - 卷号、对号在内部均为 0 基，界面显示时 +1。
 - 每对帘片记两片：side=0（A 片）、side=1（B 片）。
 - 对花约束：同对两片 (起刀位置 - 所在卷花纹基准) 对花距取余，余数相同。
+
+改区段后重新排料时，可传入上一份排法作为 preferred 旧刀位：
+1. 待裁片旧刀位全部仍可用时直接沿用，不进入回溯求解；
+2. 部分旧刀位可用时先固定这些刀位，只为其余待裁片找位置；
+3. 固定旧刀位无解时才放弃旧刀位，重新求完整排法。
+已裁片始终以已裁记录为准，不采用旧排法中的位置。
 """
 
 from __future__ import annotations
@@ -171,14 +177,56 @@ def _candidates(free_intervals, length, reference, repeat, residue):
     return out
 
 
-def solve(cfg, cuts):
-    """对未裁片排料。
+def _normalize_hint(value):
+    """把旧排法条目统一成 (roll_index, start, end)；无法识别返回 None。"""
+    if isinstance(value, dict):
+        ri = value.get("roll_index")
+        start = value.get("start", value.get("start_pos"))
+        end = value.get("end", value.get("end_pos"))
+    elif isinstance(value, (tuple, list)) and len(value) >= 2:
+        ri, start = value[0], value[1]
+        end = value[2] if len(value) >= 3 else None
+    else:
+        return None
+    if not isinstance(ri, int) or not isinstance(start, int):
+        return None
+    if end is not None and not isinstance(end, int):
+        return None
+    return ri, start, end
+
+
+def solve(cfg, cuts, preferred=None, report=None):
+    """对未裁片排料，尽量沿用 preferred 中的旧刀位。
+
+    preferred: {(pair_index, side): {"roll_index", "start", "end"}}，
+    通常传入上一份排法；已裁片的位置仍以 cuts 为准。
+
+    report（可选 dict）写入本次生成方式，便于页面提示：
+    - mode:
+      reuse_all       待裁刀位全部仍可用，直接沿用，未进入求解；
+      reuse_partial   固定仍可用的旧刀位，只为其余待裁片找位置；
+      moved           留着旧刀位会排不齐，放开后重新求完整排法；
+      fresh           没有可用的旧刀位，按完整问题求解；
+      failed          无解。
+    - pending/hint_count/reused/relocated：待裁片数、可用旧刀位线索数、
+      最终位置与旧排法相同的片数、位置发生变化的片数。
 
     返回 (ok, payload)：
-    - 成功：(True, [item, ...])，item 含 pair_index/side/roll_index/start/end/residue/cut；
+    - 成功：(True, [item, ...])，item 含 pair_index/side/roll_index/start/end/
+      residue/cut/reused；
     - 失败：(False, "中文原因")。
-    已裁片原样列入结果并标记 cut=True。
     """
+    if report is None:
+        report = {}
+    report.clear()
+    report.update({
+        "mode": "failed",
+        "pending": 0,
+        "hint_count": 0,
+        "reused": 0,
+        "relocated": 0,
+    })
+
     repeat = cfg["repeat"]
     rolls = [r for r in cfg["rolls"] if r["index"] < cfg["roll_count"]]
     pairs = [p for p in cfg["pairs"] if p["index"] < cfg["pair_count"]]
@@ -228,23 +276,124 @@ def solve(cfg, cuts):
 
     lengths = {p["index"]: p["length"] for p in pairs}
 
-    # 任务清单：双未裁对、单未裁对；已裁两片的对无需排
-    tasks = []
+    pending_keys = [
+        (p["index"], side)
+        for p in pairs
+        for side in (0, 1)
+        if (p["index"], side) not in cut_map
+    ]
+    report["pending"] = len(pending_keys)
+
+    def _in_free(ri, start, end):
+        return any(a <= start and end <= b for a, b in free[ri])
+
+    # 只保留真正可用的旧刀位：卷仍存在、长度未变、落在新区段内。
+    # 是否与同对刀位/已裁片对花一致，在下面成对挑选时判断。
+    raw_hints = {}
+    for key, value in (preferred or {}).items():
+        try:
+            pj, side = key
+        except (TypeError, ValueError):
+            continue
+        if (pj, side) in cut_map or side not in (0, 1) or pj not in lengths:
+            continue
+        norm = _normalize_hint(value)
+        if norm is None:
+            continue
+        ri, start, end = norm
+        if ri not in refs:
+            continue
+        length = lengths[pj]
+        if end is None:
+            end = start + length
+        if end - start != length:
+            continue
+        if not _in_free(ri, start, end):
+            continue
+        raw_hints[(pj, side)] = (ri, start, end)
+    report["hint_count"] = len(raw_hints)
+
+    def _build_items(placed):
+        items = []
+        for p in pairs:
+            pj = p["index"]
+            for side in (0, 1):
+                key = (pj, side)
+                if key in cut_map:
+                    c = cut_map[key]
+                    ri, start, end = c["roll_index"], c["start_pos"], c["end_pos"]
+                    is_cut = True
+                else:
+                    ri, start, end = placed[key]
+                    is_cut = False
+                items.append({
+                    "pair_index": pj, "side": side, "roll_index": ri,
+                    "start": start, "end": end,
+                    "residue": (start - refs[ri]) % repeat,
+                    "cut": is_cut,
+                    "reused": (not is_cut and raw_hints.get(key) == (ri, start, end)),
+                })
+        return items
+
+    if not pending_keys:
+        # 没有待裁片：沿用旧排法条目仅用于展示，已裁片一律按记录重列。
+        report.update({"mode": "reuse_all", "reused": 0, "relocated": 0})
+        return True, _build_items({})
+
+    # 容量预检：所有待裁片（含沿用刀位）的总长不能超过空闲区段总长
+    total_needed = sum(lengths[pj] for pj, _side in pending_keys)
+    if sum(sum(b - a for a, b in free[r["index"]]) for r in rolls) < total_needed:
+        return False, "无解：各卷可用区段总长不足，放不下全部待裁帘片。已裁记录继续保留。"
+
+    # 挑选可固定的旧刀位；成对保证对花一致，且固定刀位之间不重叠。
+    pins = {}
+    pin_residues = {}
+    pin_occupied = {}
+
+    def _try_pin(key, hint, partner_residue):
+        ri, start, end = hint
+        residue = (start - refs[ri]) % repeat
+        if partner_residue is not None and residue != partner_residue:
+            return False
+        if _overlaps(pin_occupied.get(ri, []), start, end):
+            return False
+        pins[key] = hint
+        pin_residues[key] = residue
+        pin_occupied.setdefault(ri, []).append((start, end))
+        return True
+
     for p in pairs:
         pj = p["index"]
-        cut_sides = sorted(side for (ppj, side) in cut_map if ppj == pj)
-        if cut_sides == [0, 1]:
+        cut_sides = [s for s in (0, 1) if (pj, s) in cut_map]
+        if len(cut_sides) == 2:
             continue
         if len(cut_sides) == 1:
-            cut_side = cut_sides[0]
-            cut = cut_map[(pj, cut_side)]
-            residue = (cut["start_pos"] - refs[cut["roll_index"]]) % repeat
-            tasks.append({"kind": "single", "pair": pj,
-                          "side": 1 - cut_side, "residue": residue,
-                          "length": lengths[pj]})
-        else:
-            tasks.append({"kind": "double", "pair": pj,
-                          "residue": None, "length": lengths[pj]})
+            cs = cut_sides[0]
+            partner = (pj, 1 - cs)
+            if partner in raw_hints:
+                c = cut_map[(pj, cs)]
+                partner_res = (c["start_pos"] - refs[c["roll_index"]]) % repeat
+                _try_pin(partner, raw_hints[partner], partner_res)
+            continue
+
+        first, second = (pj, 0), (pj, 1)
+        if first in raw_hints:
+            if _try_pin(first, raw_hints[first], None):
+                if second in raw_hints:
+                    _try_pin(second, raw_hints[second], pin_residues[first])
+            elif second in raw_hints:
+                _try_pin(second, raw_hints[second], None)
+        elif second in raw_hints:
+            _try_pin(second, raw_hints[second], None)
+
+    # 情形 1：全部待裁刀位都还能用，直接沿用，不进入求解。
+    if len(pins) == len(pending_keys):
+        report.update({
+            "mode": "reuse_all",
+            "reused": len(pending_keys),
+            "relocated": 0,
+        })
+        return True, _build_items(pins)
 
     # 预计算 (卷, 余数) -> 起刀位置列表，避免搜索中反复枚举。
     # 双未裁对的余数任意，故覆盖 0..repeat-1（最多 300 个余数 × 3 卷）。
@@ -272,171 +421,212 @@ def solve(cfg, cuts):
                     out.append((start, residue))
         return out
 
-    occupied = {r["index"]: [] for r in rolls}
-    placements = {}
+    def _search(fixed_hints):
+        """在固定刀位（旧刀位）基础上求其余待裁片；返回 (ok, placements)。"""
+        fixed = {}
+        for key, c in cut_map.items():
+            ri = c["roll_index"]
+            fixed[key] = (
+                ri, c["start_pos"], c["end_pos"],
+                (c["start_pos"] - refs[ri]) % repeat,
+            )
+        for key, (ri, start, end) in fixed_hints.items():
+            fixed[key] = (ri, start, end, (start - refs[ri]) % repeat)
 
-    def _free(ri):
-        total = sum(b - a for a, b in free[ri])
-        used = sum(b - a for a, b in occupied[ri])
-        return total - used
+        occupied = {r["index"]: [] for r in rolls}
+        for _key, (ri, start, end) in fixed_hints.items():
+            occupied[ri].append((start, end))
 
-    def _fits(ri, start, length):
-        end = start + length
-        if not any(a <= start and end <= b for a, b in free[ri]):
-            return False
-        return not _overlaps(occupied[ri], start, end)
-
-    def _single_options(task):
-        length, residue = task["length"], task["residue"]
-        out = []
-        for r in rolls:
-            ri = r["index"]
-            for start in candidates[(ri, residue)]:
-                if _fits(ri, start, length):
-                    out.append((ri, start))
-        return out
-
-    def _double_options(task):
-        # 返回 (ri_a, start_a, residue) 且该 A 选择至少能配到一个 B
-        length = task["length"]
-        out = []
-        for r in rolls:
-            ri = r["index"]
-            for start_a, residue in _all_starts(ri, length):
-                if not _fits(ri, start_a, length):
-                    continue
-                if _has_b(length, residue, ri, start_a, length):
-                    out.append((ri, start_a, residue))
-        return out
-
-    def _has_b(length, residue, ri_a, start_a, len_a):
-        end_a = start_a + len_a
-        for r in rolls:
-            ri = r["index"]
-            for start_b in candidates[(ri, residue)]:
-                end_b = start_b + length
-                if not any(a <= start_b and end_b <= b for a, b in free[ri]):
-                    continue
-                if _overlaps(occupied[ri], start_b, end_b):
-                    continue
-                # A、B 同卷时还要排除彼此
-                if ri == ri_a and not (end_b <= start_a or end_a <= start_b):
-                    continue
-                return True
-        return False
-
-    def _b_options(task, ri_a, start_a, residue):
-        length = task["length"]
-        end_a = start_a + length
-        out = []
-        for r in rolls:
-            ri = r["index"]
-            for start_b in candidates[(ri, residue)]:
-                end_b = start_b + length
-                if not any(a <= start_b and end_b <= b for a, b in free[ri]):
-                    continue
-                if _overlaps(occupied[ri], start_b, end_b):
-                    continue
-                if ri == ri_a and not (end_b <= start_a or end_a <= start_b):
-                    continue
-                out.append((ri, start_b))
-        return out
-
-    # 容量预检：每卷剩余空闲必须容纳得下分配约束的总量
-    total_needed = sum(t["length"] * (1 if t["kind"] == "single" else 2)
-                       for t in tasks)
-    if sum(_free(r["index"]) for r in rolls) < total_needed:
-        return False, "无解：各卷可用区段总长不足，放不下全部待裁帘片。已裁记录继续保留。"
-
-    def _forward_check(remaining):
-        # 容量再检
-        need = sum(t["length"] * (1 if t["kind"] == "single" else 2)
-                   for t in remaining)
-        if sum(_free(r["index"]) for r in rolls) < need:
-            return False
-        for t in remaining:
-            if t["kind"] == "single":
-                if not _single_options(t):
-                    return False
+        tasks = []
+        for p in pairs:
+            pj = p["index"]
+            fixed_sides = [s for s in (0, 1) if (pj, s) in fixed]
+            pending_sides = [s for s in (0, 1) if (pj, s) not in fixed]
+            if not pending_sides:
+                if len(fixed_sides) == 2 and fixed[(pj, 0)][3] != fixed[(pj, 1)][3]:
+                    return False, None
+                continue
+            if len(pending_sides) == 2:
+                tasks.append({"kind": "double", "pair": pj,
+                              "residue": None, "length": lengths[pj]})
             else:
-                if not _double_options(t):
-                    return False
-        return True
+                other = fixed_sides[0]
+                tasks.append({"kind": "single", "pair": pj,
+                              "side": pending_sides[0],
+                              "residue": fixed[(pj, other)][3],
+                              "length": lengths[pj]})
 
-    def dfs(remaining):
-        if not remaining:
-            return True
-        # MRV：选当前可行分支最少的任务
-        def branch_count(t):
-            if t["kind"] == "single":
-                return len(_single_options(t))
-            return len(_double_options(t))
+        placements = {}
 
-        scored = [(branch_count(t), i, t) for i, t in enumerate(remaining)]
-        scored.sort(key=lambda x: (x[0], x[1]))
-        if scored[0][0] == 0:
+        def _free(ri):
+            total = sum(b - a for a, b in free[ri])
+            used = sum(b - a for a, b in occupied[ri])
+            return total - used
+
+        def _fits(ri, start, length):
+            end = start + length
+            if not any(a <= start and end <= b for a, b in free[ri]):
+                return False
+            return not _overlaps(occupied[ri], start, end)
+
+        def _single_options(task):
+            length, residue = task["length"], task["residue"]
+            out = []
+            for r in rolls:
+                ri = r["index"]
+                for start in candidates[(ri, residue)]:
+                    if _fits(ri, start, length):
+                        out.append((ri, start))
+            return out
+
+        def _has_b(length, residue, ri_a, start_a, len_a):
+            end_a = start_a + len_a
+            for r in rolls:
+                ri = r["index"]
+                for start_b in candidates[(ri, residue)]:
+                    end_b = start_b + length
+                    if not any(a <= start_b and end_b <= b for a, b in free[ri]):
+                        continue
+                    if _overlaps(occupied[ri], start_b, end_b):
+                        continue
+                    # A、B 同卷时还要排除彼此
+                    if ri == ri_a and not (end_b <= start_a or end_a <= start_b):
+                        continue
+                    return True
             return False
-        _, pick_idx, task = min(scored, key=lambda x: x[0])
-        rest = remaining[:pick_idx] + remaining[pick_idx + 1:]
-        pj = task["pair"]
 
-        if task["kind"] == "single":
-            side = task["side"]
+        def _double_options(task):
+            # 返回 (ri_a, start_a, residue) 且该 A 选择至少能配到一个 B
             length = task["length"]
-            for ri, start in _single_options(task):
-                end = start + length
-                occupied[ri].append((start, end))
-                placements[(pj, side)] = (ri, start, end)
-                if _forward_check(rest) and dfs(rest):
-                    return True
-                placements.pop((pj, side))
-                occupied[ri].pop()
+            out = []
+            for r in rolls:
+                ri = r["index"]
+                for start_a, residue in _all_starts(ri, length):
+                    if not _fits(ri, start_a, length):
+                        continue
+                    if _has_b(length, residue, ri, start_a, length):
+                        out.append((ri, start_a, residue))
+            return out
+
+        def _b_options(task, ri_a, start_a, residue):
+            length = task["length"]
+            end_a = start_a + length
+            out = []
+            for r in rolls:
+                ri = r["index"]
+                for start_b in candidates[(ri, residue)]:
+                    end_b = start_b + length
+                    if not any(a <= start_b and end_b <= b for a, b in free[ri]):
+                        continue
+                    if _overlaps(occupied[ri], start_b, end_b):
+                        continue
+                    if ri == ri_a and not (end_b <= start_a or end_a <= start_b):
+                        continue
+                    out.append((ri, start_b))
+            return out
+
+        def _forward_check(remaining):
+            # 容量再检
+            need = sum(t["length"] * (1 if t["kind"] == "single" else 2)
+                       for t in remaining)
+            if sum(_free(r["index"]) for r in rolls) < need:
+                return False
+            for t in remaining:
+                if t["kind"] == "single":
+                    if not _single_options(t):
+                        return False
+                else:
+                    if not _double_options(t):
+                        return False
+            return True
+
+        def dfs(remaining):
+            if not remaining:
+                return True
+            # MRV：选当前可行分支最少的任务
+            def branch_count(t):
+                if t["kind"] == "single":
+                    return len(_single_options(t))
+                return len(_double_options(t))
+
+            scored = [(branch_count(t), i, t) for i, t in enumerate(remaining)]
+            scored.sort(key=lambda x: (x[0], x[1]))
+            if scored[0][0] == 0:
+                return False
+            _, pick_idx, task = min(scored, key=lambda x: x[0])
+            rest = remaining[:pick_idx] + remaining[pick_idx + 1:]
+            pj = task["pair"]
+
+            if task["kind"] == "single":
+                side = task["side"]
+                length = task["length"]
+                for ri, start in _single_options(task):
+                    end = start + length
+                    occupied[ri].append((start, end))
+                    placements[(pj, side)] = (ri, start, end)
+                    if _forward_check(rest) and dfs(rest):
+                        return True
+                    placements.pop((pj, side))
+                    occupied[ri].pop()
+                return False
+
+            length = task["length"]
+            for ri_a, start_a, residue in _double_options(task):
+                end_a = start_a + length
+                occupied[ri_a].append((start_a, end_a))
+                placements[(pj, 0)] = (ri_a, start_a, end_a)
+                for ri_b, start_b in _b_options(task, ri_a, start_a, residue):
+                    end_b = start_b + length
+                    occupied[ri_b].append((start_b, end_b))
+                    placements[(pj, 1)] = (ri_b, start_b, end_b)
+                    if _forward_check(rest) and dfs(rest):
+                        return True
+                    placements.pop((pj, 1))
+                    occupied[ri_b].pop()
+                placements.pop((pj, 0))
+                occupied[ri_a].pop()
             return False
 
-        length = task["length"]
-        for ri_a, start_a, residue in _double_options(task):
-            end_a = start_a + length
-            occupied[ri_a].append((start_a, end_a))
-            placements[(pj, 0)] = (ri_a, start_a, end_a)
-            for ri_b, start_b in _b_options(task, ri_a, start_a, residue):
-                end_b = start_b + length
-                occupied[ri_b].append((start_b, end_b))
-                placements[(pj, 1)] = (ri_b, start_b, end_b)
-                if _forward_check(rest) and dfs(rest):
-                    return True
-                placements.pop((pj, 1))
-                occupied[ri_b].pop()
-            placements.pop((pj, 0))
-            occupied[ri_a].pop()
-        return False
+        if not _forward_check(tasks):
+            return False, None
+        if dfs(tasks):
+            return True, placements
+        return False, None
 
-    if not dfs(tasks):
-        detail = "；".join(
-            (f"第 {t['pair'] + 1} 对剩余单片无法满足花位/区段约束"
-             if t["kind"] == "single"
-             else f"第 {t['pair'] + 1} 对找不到满足对花余数的两片")
-            for t in tasks
+    def _finish(mode, placements, pinned=None):
+        # 固定沿用的刀位不在搜索产出的 placements 里，合并后再统计/展示。
+        merged = dict(placements)
+        for key, hint in (pinned or {}).items():
+            if key not in cut_map:
+                merged.setdefault(key, hint)
+        matches = sum(
+            1 for key, hint in raw_hints.items()
+            if merged.get(key) == hint
         )
-        return False, f"无解：{detail or '没有可排的帘片'}。已裁记录继续保留。"
+        report.update({
+            "mode": mode,
+            "reused": matches,
+            "relocated": len(pending_keys) - matches,
+        })
+        return True, _build_items(merged)
 
-    items = []
-    for p in pairs:
-        pj = p["index"]
-        for side in (0, 1):
-            key = (pj, side)
-            if key in cut_map:
-                c = cut_map[key]
-                ri, start, end = c["roll_index"], c["start_pos"], c["end_pos"]
-                items.append({
-                    "pair_index": pj, "side": side, "roll_index": ri,
-                    "start": start, "end": end,
-                    "residue": (start - refs[ri]) % repeat, "cut": True,
-                })
-            else:
-                ri, start, end = placements[key]
-                items.append({
-                    "pair_index": pj, "side": side, "roll_index": ri,
-                    "start": start, "end": end,
-                    "residue": (start - refs[ri]) % repeat, "cut": False,
-                })
-    return True, items
+    # 情形 2：先固定仍可用的旧刀位，只为其余待裁片找位置。
+    if pins:
+        ok, placements = _search(pins)
+        if ok:
+            return _finish("reuse_partial", placements, pinned=pins)
+
+    # 情形 3：留着旧刀位会排不齐，才放开它们求完整排法。
+    # 没有可固定的旧刀位时就是完整问题，按 fresh 处理。
+    ok, placements = _search({})
+    if ok:
+        return _finish("moved" if pins else "fresh", placements)
+
+    detail = "；".join(
+        (f"第 {pj + 1} 对剩余单片无法满足花位/区段约束"
+         if count == 1
+         else f"第 {pj + 1} 对找不到满足对花余数的两片")
+        for pj, count in pair_cut_count.items()
+        if count < 2
+    )
+    return False, f"无解：{detail or '没有可排的帘片'}。已裁记录继续保留。"

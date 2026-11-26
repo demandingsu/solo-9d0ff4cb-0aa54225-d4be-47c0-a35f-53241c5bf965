@@ -97,6 +97,8 @@ def create_app(database=None):
                 return redirect(url_for("index"))
             fingerprint = solver.config_fingerprint(cfg)
             dbmod.save_config(db, cfg, fingerprint)
+            # 区段等参数一改，旧排法立即失效：保留明细当刀位线索，但不能再确认。
+            dbmod.invalidate_layout(db)
             db.commit()
             flash("参数已保存，请点击“生成排法”。", "ok")
         except solver.ConfigError as exc:
@@ -112,16 +114,42 @@ def create_app(database=None):
             return redirect(url_for("index"))
         fingerprint = cfg.pop("fingerprint", None) or solver.config_fingerprint(cfg)
         cuts = dbmod.list_cuts(db)
-        ok, payload = solver.solve(cfg, cuts)
+        # 旧排法作为“待裁刀位”线索：仍可用的优先沿用，不满足时才挪动。
+        _, old_items = dbmod.get_layout(db)
+        preferred = {
+            (it["pair_index"], it["side"]): it for it in old_items
+        }
+        report = {}
+        ok, payload = solver.solve(cfg, cuts, preferred=preferred, report=report)
         if not ok:
-            dbmod.clear_layout(db)
+            # 无解：标记旧排法失效（不可确认），但保留明细供下次沿用/重试。
+            dbmod.invalidate_layout(db)
             db.commit()
             flash(payload, "error")
             return redirect(url_for("index"))
         dbmod.save_layout(db, fingerprint, payload)
         db.commit()
         remaining = sum(1 for it in payload if not it["cut"])
-        flash(f"排法已生成：共 {len(payload)} 片，其中 {remaining} 片待裁。", "ok")
+        reused = report.get("reused", 0)
+        relocated = report.get("relocated", 0)
+        mode = report.get("mode")
+        if remaining == 0:
+            note = "全部帘片已裁完。"
+        elif mode == "reuse_all":
+            note = f"待裁 {remaining} 片全部沿用原刀位，未重新求解。"
+        elif mode == "reuse_partial":
+            note = f"保留 {reused} 片原刀位，仅为其余 {relocated} 片重新找位。"
+        elif mode == "moved":
+            if reused:
+                note = (
+                    "保留原刀位会排不齐，已重新求完整排法："
+                    f"{reused} 片位置未变，{relocated} 片换了位置。"
+                )
+            else:
+                note = "保留原刀位会排不齐，已重新求完整排法：待裁片全部换了位置。"
+        else:
+            note = f"其中 {remaining} 片待裁。"
+        flash(f"排法已生成：共 {len(payload)} 片，{note}", "ok")
         return redirect(url_for("index"))
 
     @app.route("/cut", methods=["POST"])
@@ -189,7 +217,10 @@ def create_app(database=None):
             flash("该片已经确认过了，请勿重复提交。", "error")
             return redirect(url_for("index"))
         cuts = dbmod.list_cuts(db)
-        ok, payload = solver.solve(cfg, cuts)
+        preferred = {
+            (it["pair_index"], it["side"]): it for it in layout_items
+        }
+        ok, payload = solver.solve(cfg, cuts, preferred=preferred)
         if ok:
             dbmod.save_layout(db, current_fp, payload)
             msg = (
@@ -197,7 +228,7 @@ def create_app(database=None):
                 "其余帘片已自动重新排齐。"
             )
         else:
-            dbmod.clear_layout(db)
+            dbmod.invalidate_layout(db)
             msg = (
                 f"第 {pair_index + 1} 对{'A' if side == 0 else 'B'}片已确认并保留；"
                 f"剩余片无解：{payload}"

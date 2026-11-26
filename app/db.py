@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS layout_item (
     start_pos   INTEGER NOT NULL,
     end_pos     INTEGER NOT NULL,
     residue     INTEGER NOT NULL,
+    reused      INTEGER NOT NULL DEFAULT 0,
     UNIQUE(pair_index, side)
 );
 
@@ -78,6 +79,12 @@ def init_db(app):
     conn = sqlite3.connect(path)
     try:
         conn.executescript(SCHEMA)
+        # 旧库升级：layout_item 增加 reused 列（标记本轮沿用的旧刀位）
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(layout_item)")}
+        if "reused" not in columns:
+            conn.execute(
+                "ALTER TABLE layout_item ADD COLUMN reused INTEGER NOT NULL DEFAULT 0"
+            )
         conn.commit()
     finally:
         conn.close()
@@ -118,7 +125,7 @@ def get_layout(db):
     items = [
         dict(r)
         for r in db.execute(
-            "SELECT pair_index, side, roll_index, start_pos, end_pos, residue "
+            "SELECT pair_index, side, roll_index, start_pos, end_pos, residue, reused "
             "FROM layout_item ORDER BY pair_index, side"
         ).fetchall()
     ]
@@ -133,13 +140,14 @@ def save_layout(db, fingerprint, items):
     db.executemany(
         """
         INSERT INTO layout_item
-            (pair_index, side, roll_index, start_pos, end_pos, residue)
-        VALUES (?, ?, ?, ?, ?, ?)
+            (pair_index, side, roll_index, start_pos, end_pos, residue, reused)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         [
             (
                 it["pair_index"], it["side"], it["roll_index"],
                 it["start"], it["end"], it["residue"],
+                1 if it.get("reused") else 0,
             )
             for it in items
         ],
@@ -149,6 +157,11 @@ def save_layout(db, fingerprint, items):
 def clear_layout(db):
     db.execute("DELETE FROM layout_item")
     db.execute("DELETE FROM layout")
+
+
+def invalidate_layout(db):
+    """把排法标记为失效但保留明细：不可再确认，却能作为下次沿用的刀位线索。"""
+    db.execute("UPDATE layout SET fingerprint = '' WHERE id = 1")
 
 
 # ---------- cuts ----------
